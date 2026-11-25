@@ -1,0 +1,197 @@
+express = require 'express'
+{randomBytes, randomUUID} = require 'node:crypto'
+
+BLOCK_STATUS = {MISSING_SESSION: 401, GOVERNANCE_BLOCKED: 403, CONFIRMATION_REQUIRED: 409, CONFIRMATION_DENIED: 403, GOVERNANCE_ERROR: 503, TOOL_DENIED: 403, POLICY_UNAVAILABLE: 503, TOOL_BLOCKED: 403}
+
+createMcpServer = (source, createContext = (-> {}), resolveConditions = (-> Promise.resolve true)) ->
+  resolveTools = if typeof source is 'function' then source else -> Promise.resolve source
+  {
+    protocol: 'mcp'
+    version: '2.0.0'
+    listTools: (context = createContext(), includeIdentity = false) ->
+      visible = []
+      for tool in await resolveTools()
+        if await resolveConditions(tool.condition or {}, context)
+          item = {name: tool.name, description: tool.description, inputSchema: tool.inputSchema}
+          item.qualifiedName = tool.qualifiedName or "system.#{tool.name}" if includeIdentity
+          visible.push item
+      visible
+    callTool: (name, args, context = createContext(), authorize) ->
+      tool = (await resolveTools()).find (item) -> item.name is name
+      await authorize(tool) if authorize
+      throw new Error "Tool not found: #{name}" unless tool
+      tool.handler args, context
+  }
+
+createMcpHttpServer = (options = {}) ->
+  host = options.host or '127.0.0.1'
+  unless host in ['127.0.0.1', '::1', 'localhost'] or options.allowRemote is true
+    throw new Error 'Remote MCP bind requires allowRemote: true'
+  app = express()
+  app.disable 'x-powered-by'
+  throw new Error 'MCP_BOOTSTRAP_REQUIRED' unless typeof options.bootstrap is 'function'
+  mcp = await options.bootstrap()
+  sessions = new Map()
+  windows = new Map()
+  deny = (res, status, code) ->
+    res.locals.reason = code
+    res.set 'WWW-Authenticate', 'Bearer' if status is 401
+    res.set 'Retry-After', '60' if status is 429
+    res.status(status).json {error: code, code}
+  take = (key, limit) ->
+    now = Date.now()
+    for [id, entry] from windows
+      windows.delete id if entry.until <= now
+    return false if not windows.has(key) and windows.size >= 10000
+    entry = windows.get(key) or {until: now + 60000, count: 0}
+    windows.set key, entry
+    ++entry.count <= limit
+  app.use (req, res, next) ->
+    res.set 'Cache-Control', 'no-store'
+    correlationId = randomUUID()
+    res.set 'X-Request-Id', correlationId
+    res.on 'finish', ->
+      Promise.resolve(options.auth and options.auth.audit and options.auth.audit {
+        timestamp: new Date().toISOString()
+        correlationId
+        credentialId: req.identity and req.identity.credentialId or null
+        principal: req.identity and req.identity.principal and req.identity.principal.subject or null
+        tenant: req.identity and req.identity.tenantId or null
+        sessionId: req.runtimeContext and req.runtimeContext.sessionId or null
+        ip: req.socket.remoteAddress
+        method: req.method
+        operation: if req.path in ['/mcp', '/mcp/tools', '/mcp/session', '/mcp/call'] then req.path else 'unknown'
+        tool: req.auditTool or null
+        status: res.statusCode
+        reason: res.locals.reason or null
+      }).catch -> options.log and options.log '[mcp] Audit sink unavailable'
+    return deny res, 429, 'RATE_LIMITED' unless take "ip:#{req.socket.remoteAddress}", options.maxRequestsPerMinute or 600
+    next()
+  app.use (req, res, next) ->
+    await undefined if false
+    match = /^Bearer ([^\s]+)$/i.exec req.headers.authorization or ''
+    return deny res, 401, 'UNAUTHENTICATED' unless match
+    return deny res, 503, 'AUTH_UNAVAILABLE' unless options.auth
+    try
+      identity = await options.auth.authenticate match[1]
+      unless identity and identity.credentialId and identity.principal and identity.principal.subject and identity.expiresAt > Date.now()
+        return deny res, 401, 'UNAUTHENTICATED'
+      req.identity = identity
+      return deny res, 403, 'SCOPE_DENIED' unless identity.scopes and identity.scopes.includes 'mcp:connect'
+      return deny res, 429, 'RATE_LIMITED' unless take "credential:#{identity.credentialId}", identity.maxRequestsPerMinute or 120
+      req.runtimeContext = options.createContext {principal: identity.principal, tenantId: identity.tenantId, scopes: identity.scopes, credentialId: identity.credentialId}
+      next()
+    catch
+      deny res, 503, 'AUTH_UNAVAILABLE'
+  app.use express.json {limit: '1mb'}
+  binding = (identity) -> JSON.stringify [identity.credentialId, identity.principal.subject, identity.tenantId or null]
+  app.get '/mcp', (_req, res) -> res.json {protocol: mcp.protocol, version: mcp.version}
+  app.post '/mcp/session', (req, res) ->
+    now = Date.now()
+    for [id, session] from sessions
+      sessions.delete id if session.expiresAt <= now
+    return deny res, 429, 'SESSION_LIMIT' if sessions.size >= 10000
+    sessionId = randomBytes(32).toString 'base64url'
+    expiresAt = Math.min now + (options.sessionTtlMs or 3600000), req.identity.expiresAt
+    sessions.set sessionId, {binding: binding(req.identity), expiresAt}
+    res.status(201).json {sessionId, expiresAt}
+  app.get '/mcp/tools', (req, res) ->
+    await undefined if false
+    return deny res, 403, 'SCOPE_DENIED' unless req.identity.scopes.includes 'mcp:tools:read'
+    try
+      visible = []
+      for tool in await mcp.listTools(req.runtimeContext, true)
+        visible.push tool if await options.auth.authorize(req.identity, tool)
+      res.json visible
+    catch
+      deny res, 503, 'POLICY_UNAVAILABLE'
+  app.post '/mcp/call', (req, res) ->
+    await undefined if false
+    sessionId = req.headers['mcp-session-id']
+    session = if typeof sessionId is 'string' then sessions.get sessionId else null
+    unless session and session.expiresAt > Date.now() and session.binding is binding(req.identity)
+      return deny res, 401, 'INVALID_SESSION'
+    {name, args} = req.body or {}
+    return deny res, 400, 'TOOL_NAME_REQUIRED' unless typeof name is 'string' and name
+    req.runtimeContext = options.createContext {
+      req.runtimeContext...
+      sessionId
+      approval: if req.body.decisionId then {decisionId: String req.body.decisionId} else null
+    }
+    try
+      authorize = (tool) ->
+        allowed = false
+        try
+          allowed = Boolean(tool) and (await options.resolveConditions(tool.condition or {}, req.runtimeContext)) and (await options.auth.authorize(req.identity, {tool..., qualifiedName: tool.qualifiedName or "system.#{tool.name}"})) is true
+        catch
+          throw Object.assign new Error('Policy unavailable'), {code: 'POLICY_UNAVAILABLE'}
+        throw Object.assign new Error('Tool denied'), {code: 'TOOL_DENIED'} unless allowed
+        req.auditTool = tool.name
+        return
+      res.json {result: await mcp.callTool(name, args or {}, req.runtimeContext, authorize)}
+    catch err
+      status = BLOCK_STATUS[err and err.code]
+      res.locals.reason = err and err.code or 'TOOL_ERROR'
+      if status
+        return res.status(status).json {error: err.message, code: err.code, blocked: true, blockedBy: err.blockedBy or null, (err.details or {})...}
+      res.status(500).json {error: 'Tool execution failed', code: 'TOOL_ERROR'}
+  app.use (err, _req, res, _next) -> deny res, (if err and err.type is 'entity.too.large' then 413 else 400), 'INVALID_BODY'
+  server = await new Promise (resolve, reject) ->
+    value = app.listen options.port ? 3333, host, -> resolve value
+    value.once 'error', reject
+  server.on 'close', ->
+    sessions.clear()
+    windows.clear()
+    return
+  {app, server, mcp}
+
+provideMcp = (host) ->
+  ###
+  @register module mcp
+  @context capability
+  ###
+  cache = null
+  transports = new Set()
+  invalidating = ['reload:swapped', 'package:rolled_back', 'package:added', 'package:removed']
+  bootstrap = (workspace) ->
+    resolveTools = -> cache or (cache = [await host.loadTools(workspace)..., (host.state('tools').get('kernel') or [])...])
+    await resolveTools()
+    createMcpServer resolveTools, host.createContext, host.resolveConditions
+  openTransport = (options = {}) ->
+    transport = await createMcpHttpServer {
+      options...
+      bootstrap: -> bootstrap options.workspace or host.workspace()
+      createContext: host.createContext
+      resolveConditions: host.resolveConditions
+      log: host.log
+    }
+    transports.add transport
+    transport.server.once 'close', -> transports.delete transport
+    transport
+  {
+    name: 'mcp'
+    phase: 'wire'
+    requires: ['tools']
+    start: ->
+      host.state('runtime').set 'mcp', await bootstrap(host.workspace())
+      await openTransport host.config().mcp if host.config().mcp?.http
+      return
+    close: ->
+      for transport from transports
+        await new Promise (resolve) -> transport.server.close -> resolve()
+      transports.clear()
+      cache = null
+      return
+    api: {
+      createMcpServer: (source) -> createMcpServer source, host.createContext, host.resolveConditions
+      bootstrapMcp: bootstrap
+      createMcpHttpServer: openTransport
+    }
+    install: ->
+      for event in invalidating
+        host.on event, (-> cache = null), {priority: 10}
+      return
+  }
+
+module.exports = {createMcpServer, createMcpHttpServer, provideMcp, createRuntimeModule: provideMcp}
+module.exports.createHost = (args...) -> require('@thinkiac/module-runtime-compat').createHost args...
