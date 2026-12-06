@@ -1,4 +1,5 @@
-var BLOCK_STATUS, createMcpHttpServer, createMcpServer, express, provideMcp, randomBytes, randomUUID;
+var BLOCK_STATUS, createMcpHttpServer, createMcpServer, express, provideMcp, randomBytes, randomUUID,
+  indexOf = [].indexOf;
 
 express = require('express');
 
@@ -64,7 +65,7 @@ createMcpServer = function(source, createContext = (function() {
 };
 
 createMcpHttpServer = async function(options = {}) {
-  var app, binding, deny, host, mcp, server, sessions, take, windows;
+  var SUPPORTED_PROTOCOL_VERSIONS, app, binding, deny, host, jsonRpcError, jsonRpcResult, mcp, server, sessions, take, validStreamableSession, windows;
   host = options.host || '127.0.0.1';
   if (!((host === '127.0.0.1' || host === '::1' || host === 'localhost') || options.allowRemote === true)) {
     throw new Error('Remote MCP bind requires allowRemote: true');
@@ -179,6 +180,50 @@ createMcpHttpServer = async function(options = {}) {
   binding = function(identity) {
     return JSON.stringify([identity.credentialId, identity.principal.subject, identity.tenantId || null]);
   };
+  SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26'];
+  jsonRpcError = function(res, id, code, message, status = 200) {
+    var resolvedId;
+    resolvedId = id === void 0 ? null : id;
+    return res.status(status).json({
+      jsonrpc: '2.0',
+      id: resolvedId,
+      error: {code, message}
+    });
+  };
+  jsonRpcResult = function(res, id, result) {
+    var resolvedId;
+    resolvedId = id === void 0 ? null : id;
+    return res.json({
+      jsonrpc: '2.0',
+      id: resolvedId,
+      result
+    });
+  };
+  validStreamableSession = function(req) {
+    var id, now, session, sessionId, x;
+    sessionId = req.headers['mcp-session-id'];
+    if (!(typeof sessionId === 'string' && sessionId)) {
+      return {
+        error: 'MISSING_SESSION',
+        status: 400
+      };
+    }
+    now = Date.now();
+    for (x of sessions) {
+      [id, session] = x;
+      if (session.expiresAt <= now) {
+        sessions.delete(id);
+      }
+    }
+    session = sessions.get(sessionId);
+    if (!(session && session.expiresAt > now && session.binding === binding(req.identity))) {
+      return {
+        error: 'INVALID_SESSION',
+        status: 401
+      };
+    }
+    return {session, sessionId};
+  };
   app.get('/mcp', function(_req, res) {
     return res.json({
       protocol: mcp.protocol,
@@ -291,7 +336,217 @@ createMcpHttpServer = async function(options = {}) {
       });
     }
   });
+  app.post('/mcp', async function(req, res) {
+    var args, authorize, body, checked, err, existing, expiresAt, headerSessionId, i, id, jsonrpc, known, len, method, negotiatedVersion, now, params, ref, requestedVersion, result, session, sessionId, sid, text, tool, tools, value, visible, x;
+    if (false) {
+      await void 0;
+    }
+    body = req.body || {};
+    if (!(body && typeof body === 'object' && !Array.isArray(body))) {
+      return jsonRpcError(res, null, -32600, 'Invalid Request', 400);
+    }
+    ({jsonrpc, id, method, params} = body);
+    if (!(jsonrpc === '2.0' && typeof method === 'string' && method)) {
+      return jsonRpcError(res, id, -32600, 'Invalid Request');
+    }
+    if (method === 'initialize') {
+      if (!(params && typeof params.protocolVersion === 'string' && params.protocolVersion)) {
+        return jsonRpcError(res, id, -32602, 'Invalid params: protocolVersion is required');
+      }
+      requestedVersion = params.protocolVersion;
+      negotiatedVersion = indexOf.call(SUPPORTED_PROTOCOL_VERSIONS, requestedVersion) >= 0 ? requestedVersion : '2025-06-18';
+      now = Date.now();
+      for (x of sessions) {
+        [sid, session] = x;
+        if (session.expiresAt <= now) {
+          sessions.delete(sid);
+        }
+      }
+      headerSessionId = req.headers['mcp-session-id'];
+      if (typeof headerSessionId === 'string' && headerSessionId) {
+        existing = sessions.get(headerSessionId);
+        if (!(existing && existing.expiresAt > now && existing.binding === binding(req.identity))) {
+          res.locals.reason = 'INVALID_SESSION';
+          return res.status(401).json({
+            error: 'INVALID_SESSION',
+            code: 'INVALID_SESSION'
+          });
+        }
+        sessionId = headerSessionId;
+        existing.protocolVersion = negotiatedVersion;
+        existing.initialized = false;
+      } else {
+        sessionId = randomBytes(32).toString('base64url');
+        expiresAt = Math.min(now + (options.sessionTtlMs || 3600000), req.identity.expiresAt);
+        sessions.set(sessionId, {
+          binding: binding(req.identity),
+          expiresAt,
+          protocolVersion: negotiatedVersion,
+          initialized: false
+        });
+      }
+      res.set('Mcp-Session-Id', sessionId);
+      return jsonRpcResult(res, id, {
+        protocolVersion: negotiatedVersion,
+        capabilities: {
+          tools: {}
+        },
+        serverInfo: {
+          name: '@thinkiac/module-mcp',
+          version: '0.1.0'
+        }
+      });
+    }
+    if (typeof method === 'string' && method.indexOf('notifications/') === 0) {
+      checked = validStreamableSession(req);
+      if (checked.error) {
+        res.locals.reason = checked.error;
+        return res.status(checked.status).json({
+          error: checked.error,
+          code: checked.error
+        });
+      }
+      if (method === 'notifications/initialized') {
+        checked.session.initialized = true;
+      }
+      return res.status(202).end();
+    }
+    checked = validStreamableSession(req);
+    if (checked.error) {
+      res.locals.reason = checked.error;
+      return res.status(checked.status).json({
+        error: checked.error,
+        code: checked.error
+      });
+    }
+    req.runtimeContext = options.createContext({
+      ...req.runtimeContext,
+      sessionId: checked.sessionId
+    });
+    if (method === 'ping') {
+      return jsonRpcResult(res, id, {});
+    }
+    if (method === 'tools/list') {
+      if (!(req.identity.scopes && req.identity.scopes.includes('mcp:tools:read'))) {
+        res.locals.reason = 'SCOPE_DENIED';
+        return res.status(403).json({
+          error: 'SCOPE_DENIED',
+          code: 'SCOPE_DENIED'
+        });
+      }
+      try {
+        visible = [];
+        ref = (await mcp.listTools(req.runtimeContext, true));
+        for (i = 0, len = ref.length; i < len; i++) {
+          tool = ref[i];
+          if ((await options.auth.authorize(req.identity, tool))) {
+            visible.push(tool);
+          }
+        }
+        return jsonRpcResult(res, id, {
+          tools: visible
+        });
+      } catch (error) {
+        return jsonRpcError(res, id, -32603, 'Internal error: tool list unavailable');
+      }
+    }
+    if (method === 'tools/call') {
+      if (!(params && typeof params.name === 'string' && params.name)) {
+        return jsonRpcError(res, id, -32602, 'Invalid params: name is required');
+      }
+      args = params.arguments || {};
+      if (!(args && typeof args === 'object' && !Array.isArray(args))) {
+        return jsonRpcError(res, id, -32602, 'Invalid params: arguments must be an object');
+      }
+      try {
+        tools = (await mcp.listTools(req.runtimeContext, true));
+        known = tools.some(function(tool) {
+          return tool.name === params.name;
+        });
+        if (!known) {
+          return jsonRpcError(res, id, -32602, `Tool not found: ${params.name}`);
+        }
+        authorize = async function(tool) {
+          var allowed;
+          allowed = false;
+          try {
+            allowed = Boolean(tool) && ((await options.resolveConditions(tool.condition || {}, req.runtimeContext))) && ((await options.auth.authorize(req.identity, {
+              ...tool,
+              qualifiedName: tool.qualifiedName || `system.${tool.name}`
+            }))) === true;
+          } catch (error) {
+            throw Object.assign(new Error('Policy unavailable'), {
+              code: 'POLICY_UNAVAILABLE'
+            });
+          }
+          if (!allowed) {
+            throw Object.assign(new Error('Tool denied'), {
+              code: 'TOOL_DENIED'
+            });
+          }
+          req.auditTool = tool.name;
+        };
+        result = (await mcp.callTool(params.name, args, req.runtimeContext, authorize));
+        value = result === void 0 ? null : result;
+        text = typeof value === 'string' ? value : JSON.stringify(value);
+        return jsonRpcResult(res, id, {
+          content: [
+            {
+              type: 'text',
+              text
+            }
+          ],
+          isError: false
+        });
+      } catch (error) {
+        err = error;
+        if (err && err.message && err.message.indexOf('Tool not found:') === 0) {
+          return jsonRpcError(res, id, -32602, err.message);
+        }
+        if (err && err.code && BLOCK_STATUS[err.code]) {
+          res.locals.reason = err.code;
+          return jsonRpcError(res, id, -32603, `${err.code}: ${err.message}`);
+        }
+        text = err && err.message ? err.message : 'Tool execution failed';
+        return jsonRpcResult(res, id, {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                error: text
+              })
+            }
+          ],
+          isError: true
+        });
+      }
+    }
+    return jsonRpcError(res, id, -32601, `Method not found: ${method}`);
+  });
+  app.delete('/mcp', function(req, res) {
+    var checked;
+    checked = validStreamableSession(req);
+    if (checked.error) {
+      res.locals.reason = checked.error;
+      return res.status(checked.status).json({
+        error: checked.error,
+        code: checked.error
+      });
+    }
+    sessions.delete(checked.sessionId);
+    return res.status(204).end();
+  });
   app.use(function(err, _req, res, _next) {
+    if (_req.method === 'POST' && _req.path === '/mcp' && err && err.type === 'entity.parse.failed') {
+      return res.status(400).json({
+        jsonrpc: '2.0',
+        id: null,
+        error: {
+          code: -32700,
+          message: 'Parse error'
+        }
+      });
+    }
     return deny(res, (err && err.type === 'entity.too.large' ? 413 : 400), 'INVALID_BODY');
   });
   server = (await new Promise(function(resolve, reject) {

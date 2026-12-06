@@ -85,6 +85,24 @@ createMcpHttpServer = (options = {}) ->
       deny res, 503, 'AUTH_UNAVAILABLE'
   app.use express.json {limit: '1mb'}
   binding = (identity) -> JSON.stringify [identity.credentialId, identity.principal.subject, identity.tenantId or null]
+  SUPPORTED_PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26']
+  jsonRpcError = (res, id, code, message, status = 200) ->
+    resolvedId = if id is undefined then null else id
+    res.status(status).json {jsonrpc: '2.0', id: resolvedId, error: {code, message}}
+  jsonRpcResult = (res, id, result) ->
+    resolvedId = if id is undefined then null else id
+    res.json {jsonrpc: '2.0', id: resolvedId, result}
+  validStreamableSession = (req) ->
+    sessionId = req.headers['mcp-session-id']
+    unless typeof sessionId is 'string' and sessionId
+      return {error: 'MISSING_SESSION', status: 400}
+    now = Date.now()
+    for [id, session] from sessions
+      sessions.delete id if session.expiresAt <= now
+    session = sessions.get sessionId
+    unless session and session.expiresAt > now and session.binding is binding(req.identity)
+      return {error: 'INVALID_SESSION', status: 401}
+    {session, sessionId}
   app.get '/mcp', (_req, res) -> res.json {protocol: mcp.protocol, version: mcp.version}
   app.post '/mcp/session', (req, res) ->
     now = Date.now()
@@ -135,7 +153,108 @@ createMcpHttpServer = (options = {}) ->
       if status
         return res.status(status).json {error: err.message, code: err.code, blocked: true, blockedBy: err.blockedBy or null, (err.details or {})...}
       res.status(500).json {error: 'Tool execution failed', code: 'TOOL_ERROR'}
-  app.use (err, _req, res, _next) -> deny res, (if err and err.type is 'entity.too.large' then 413 else 400), 'INVALID_BODY'
+  app.post '/mcp', (req, res) ->
+    await undefined if false
+    body = req.body or {}
+    unless body and typeof body is 'object' and not Array.isArray body
+      return jsonRpcError res, null, -32600, 'Invalid Request', 400
+    {jsonrpc, id, method, params} = body
+    unless jsonrpc is '2.0' and typeof method is 'string' and method
+      return jsonRpcError res, id, -32600, 'Invalid Request'
+    if method is 'initialize'
+      return jsonRpcError res, id, -32602, 'Invalid params: protocolVersion is required' unless params and typeof params.protocolVersion is 'string' and params.protocolVersion
+      requestedVersion = params.protocolVersion
+      negotiatedVersion = if requestedVersion in SUPPORTED_PROTOCOL_VERSIONS then requestedVersion else '2025-06-18'
+      now = Date.now()
+      for [sid, session] from sessions
+        sessions.delete sid if session.expiresAt <= now
+      headerSessionId = req.headers['mcp-session-id']
+      if typeof headerSessionId is 'string' and headerSessionId
+        existing = sessions.get headerSessionId
+        unless existing and existing.expiresAt > now and existing.binding is binding(req.identity)
+          res.locals.reason = 'INVALID_SESSION'
+          return res.status(401).json {error: 'INVALID_SESSION', code: 'INVALID_SESSION'}
+        sessionId = headerSessionId
+        existing.protocolVersion = negotiatedVersion
+        existing.initialized = false
+      else
+        sessionId = randomBytes(32).toString 'base64url'
+        expiresAt = Math.min now + (options.sessionTtlMs or 3600000), req.identity.expiresAt
+        sessions.set sessionId, {binding: binding(req.identity), expiresAt, protocolVersion: negotiatedVersion, initialized: false}
+      res.set 'Mcp-Session-Id', sessionId
+      return jsonRpcResult res, id, {protocolVersion: negotiatedVersion, capabilities: {tools: {}}, serverInfo: {name: '@thinkiac/module-mcp', version: '0.1.0'}}
+    if typeof method is 'string' and method.indexOf('notifications/') is 0
+      checked = validStreamableSession req
+      if checked.error
+        res.locals.reason = checked.error
+        return res.status(checked.status).json {error: checked.error, code: checked.error}
+      if method is 'notifications/initialized'
+        checked.session.initialized = true
+      return res.status(202).end()
+    checked = validStreamableSession req
+    if checked.error
+      res.locals.reason = checked.error
+      return res.status(checked.status).json {error: checked.error, code: checked.error}
+    req.runtimeContext = options.createContext {
+      req.runtimeContext...
+      sessionId: checked.sessionId
+    }
+    if method is 'ping'
+      return jsonRpcResult res, id, {}
+    if method is 'tools/list'
+      unless req.identity.scopes and req.identity.scopes.includes 'mcp:tools:read'
+        res.locals.reason = 'SCOPE_DENIED'
+        return res.status(403).json {error: 'SCOPE_DENIED', code: 'SCOPE_DENIED'}
+      try
+        visible = []
+        for tool in await mcp.listTools(req.runtimeContext, true)
+          visible.push tool if await options.auth.authorize(req.identity, tool)
+        return jsonRpcResult res, id, {tools: visible}
+      catch
+        return jsonRpcError res, id, -32603, 'Internal error: tool list unavailable'
+    if method is 'tools/call'
+      unless params and typeof params.name is 'string' and params.name
+        return jsonRpcError res, id, -32602, 'Invalid params: name is required'
+      args = params.arguments or {}
+      unless args and typeof args is 'object' and not Array.isArray args
+        return jsonRpcError res, id, -32602, 'Invalid params: arguments must be an object'
+      try
+        tools = await mcp.listTools(req.runtimeContext, true)
+        known = tools.some (tool) -> tool.name is params.name
+        return jsonRpcError res, id, -32602, "Tool not found: #{params.name}" unless known
+        authorize = (tool) ->
+          allowed = false
+          try
+            allowed = Boolean(tool) and (await options.resolveConditions(tool.condition or {}, req.runtimeContext)) and (await options.auth.authorize(req.identity, {tool..., qualifiedName: tool.qualifiedName or "system.#{tool.name}"})) is true
+          catch
+            throw Object.assign new Error('Policy unavailable'), {code: 'POLICY_UNAVAILABLE'}
+          throw Object.assign new Error('Tool denied'), {code: 'TOOL_DENIED'} unless allowed
+          req.auditTool = tool.name
+          return
+        result = await mcp.callTool(params.name, args, req.runtimeContext, authorize)
+        value = if result is undefined then null else result
+        text = if typeof value is 'string' then value else JSON.stringify value
+        return jsonRpcResult res, id, {content: [{type: 'text', text}], isError: false}
+      catch err
+        if err and err.message and err.message.indexOf('Tool not found:') is 0
+          return jsonRpcError res, id, -32602, err.message
+        if err and err.code and BLOCK_STATUS[err.code]
+          res.locals.reason = err.code
+          return jsonRpcError res, id, -32603, "#{err.code}: #{err.message}"
+        text = if err and err.message then err.message else 'Tool execution failed'
+        return jsonRpcResult res, id, {content: [{type: 'text', text: JSON.stringify {error: text}}], isError: true}
+    jsonRpcError res, id, -32601, "Method not found: #{method}"
+  app.delete '/mcp', (req, res) ->
+    checked = validStreamableSession req
+    if checked.error
+      res.locals.reason = checked.error
+      return res.status(checked.status).json {error: checked.error, code: checked.error}
+    sessions.delete checked.sessionId
+    res.status(204).end()
+  app.use (err, _req, res, _next) ->
+    if _req.method is 'POST' and _req.path is '/mcp' and err and err.type is 'entity.parse.failed'
+      return res.status(400).json {jsonrpc: '2.0', id: null, error: {code: -32700, message: 'Parse error'}}
+    deny res, (if err and err.type is 'entity.too.large' then 413 else 400), 'INVALID_BODY'
   server = await new Promise (resolve, reject) ->
     value = app.listen options.port ? 3333, host, -> resolve value
     value.once 'error', reject

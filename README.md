@@ -34,7 +34,14 @@ o encerramento fecha todos os transportes abertos pelo provedor.
 - Auditoria com correlação e erros de governança mapeados para HTTP.
 - Bind local por padrão; bind remoto exige `allowRemote: true`.
 
-Este transporte preserva o protocolo HTTP existente; não afirma implementar todos
-os transportes ou a especificação MCP oficial atual.
+## Transporte Streamable HTTP (Spec MCP Oficial)
+
+Além do transporte HTTP proprietário, `POST /mcp` implementa o transporte
+Streamable HTTP da Spec MCP Oficial (`2025-06-18` e `2025-03-26`):
+`initialize`, `ping`, `tools/list` e `tools/call` em JSON-RPC 2.0, com
+sessões via header `Mcp-Session-Id` e a mesma autenticação Bearer e
+autorização do transporte proprietário. Respostas sempre em JSON — SSE,
+paginação por cursor e batches JSON-RPC não estão implementados.
+[Contratos](docs/contracts.md) tem o handshake, os erros e exemplos curl.
 
 [Contratos e configuração](docs/contracts.md) · [Migração e testes](docs/migration.md)
